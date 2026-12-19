@@ -185,8 +185,7 @@ model.transformer.use_transformer_engine_op_fuser=false \
 model.transformer.use_fused_weighted_squared_relu=false \
 model.transformer.moe_router_fusion=false model.transformer.moe_router_aux_loss_fusion=false \
 model.transformer.cross_entropy_loss_fusion=false \
-ddp.grad_reduce_in_fp32=true ddp.megatron_fsdp_grad_comm_dtype=float32 \
-ddp.megatron_fsdp_main_grads_dtype=float32
+ddp.grad_reduce_in_fp32=true ddp.megatron_fsdp_grad_comm_dtype=float32
 ```
 
 To check a replay on the reference path, use these overrides and
