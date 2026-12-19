@@ -21,7 +21,7 @@ fuser uses unit scales because Ergo applies routing weights after the expert
 output normalization. That final operation uses a Triton kernel.
 The kernel normalizes in FP32, rounds to BF16, applies the routing weight in
 FP32 and sends BF16 outputs to NCCL EP for combination. FSDP communicates
-gradients in BF16 and stores the main gradients in FP32. These rounding steps
+and stores the main gradients in BF16, the parameter dtype. These rounding steps
 can change training results relative to the FP32 all-to-all path.
 
 Both recipes start with random weights and use mock data by default.
@@ -185,7 +185,8 @@ model.transformer.use_transformer_engine_op_fuser=false \
 model.transformer.use_fused_weighted_squared_relu=false \
 model.transformer.moe_router_fusion=false model.transformer.moe_router_aux_loss_fusion=false \
 model.transformer.cross_entropy_loss_fusion=false \
-ddp.grad_reduce_in_fp32=true ddp.megatron_fsdp_grad_comm_dtype=float32
+ddp.grad_reduce_in_fp32=true ddp.megatron_fsdp_grad_comm_dtype=float32 \
+ddp.megatron_fsdp_main_grads_dtype=float32
 ```
 
 To check a replay on the reference path, use these overrides and
