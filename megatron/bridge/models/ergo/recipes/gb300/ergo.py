@@ -63,8 +63,10 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     cfg.train.train_iters = 25
     cfg.train.micro_batch_size = 1
     cfg.train.global_batch_size = 16
-    cfg.train.manual_gc = False
-    cfg.train.manual_gc_interval = 0
+    # Automatic GC pauses each rank at a different moment, and the other ranks wait for it in
+    # the next collective. Collect on every rank at the same step instead.
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
     cfg.validation.eval_iters = 0
     cfg.validation.eval_interval = None
 
