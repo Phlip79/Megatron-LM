@@ -364,6 +364,20 @@ def _check_source_tensors(hf_config: PretrainedConfig) -> None:
     _check_expert_scales(_source_tensor_names(path), hf_config)
 
 
+class ErgoRouterMapping(AutoMapping):
+    """Report rounding at the first routed layer while mapping the router kernel."""
+
+    def hf_to_megatron(
+        self, hf_weights: torch.Tensor, megatron_module: torch.nn.Module
+    ) -> torch.Tensor:
+        dtype = megatron_module.weight.dtype
+        if hf_weights.dtype == torch.float32 and dtype in (torch.float16, torch.bfloat16):
+            logger.warning(
+                "Ergo import rounds FP32 gate_kernel tensors to the %s router weight.", dtype
+            )
+        return super().hf_to_megatron(hf_weights, megatron_module)
+
+
 class ErgoExpertStackMapping(ReplicatedMapping):
     """Map one complete expert at ETP=1. HF stacks experts on the leading axis."""
 
@@ -699,49 +713,6 @@ class ErgoBridge(MegatronModelBridge):
             saved.update(dict.fromkeys(keys, name))
             config_file.write_text(json.dumps(saved, indent=2) + "\n")
 
-    def load_weights_hf_to_megatron(
-        self,
-        hf_pretrained: PreTrainedCausalLM,
-        megatron_model: HybridModel | list[HybridModel],
-        *args: Any,
-        **kwargs: Any,
-    ) -> list[HybridModel]:
-        """Load the weights, warning once when an FP32 ``gate_kernel`` is rounded on import."""
-        models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
-        if any(param.is_meta for model in models for param in model.parameters()):
-            raise NotImplementedError(
-                "Ergo cannot import HF weights into meta parameters. Convert to a Megatron "
-                "checkpoint before starting MFSDP v2 training."
-            )
-        self._warn_if_router_kernel_is_rounded(hf_pretrained, megatron_model)
-        return super().load_weights_hf_to_megatron(hf_pretrained, megatron_model, *args, **kwargs)
-
-    def _warn_if_router_kernel_is_rounded(
-        self, hf_pretrained: PreTrainedCausalLM, megatron_model: HybridModel | list[HybridModel]
-    ) -> None:
-        models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
-        router = next(
-            (
-                param
-                for model in models
-                for name, param in model.named_parameters()
-                if name.endswith("mlp.router.weight")
-            ),
-            None,
-        )
-        state = getattr(hf_pretrained, "state", None)
-        if router is None or router.dtype == torch.float32 or state is None:
-            return
-        sparse = _layer_types(self.hf_config, "mlp_layer_types", MLP_LAYER_TYPES).index("sparse")
-        key = f"layers.{sparse}.feed_forward.gate_kernel"
-        if state[key].dtype == torch.float32:
-            # A transformers-saved checkpoint stores gate_kernel in FP32; the release stores BF16.
-            logger.warning(
-                "Ergo import rounds the FP32 gate_kernel tensors of %s to the %s router weight.",
-                getattr(hf_pretrained, "model_name_or_path", "the source"),
-                router.dtype,
-            )
-
     def build_conversion_tasks(
         self,
         hf_pretrained: PreTrainedCausalLM | PretrainedConfig,
@@ -850,6 +821,7 @@ class ErgoBridge(MegatronModelBridge):
             AutoMapping("decoder.final_norm.weight", "norm.weight"),
         ]
         mlp_layer_types = _layer_types(self.hf_config, "mlp_layer_types", MLP_LAYER_TYPES)
+        router_mapping: type[AutoMapping] = ErgoRouterMapping
         for i, kind in enumerate(mlp_layer_types):
             hf, attn, ffn = f"layers.{i}", f"decoder.layers.{2 * i}", f"decoder.layers.{2 * i + 1}"
             mappings += [
@@ -876,9 +848,11 @@ class ErgoBridge(MegatronModelBridge):
                 ReplicatedMapping(f"{ffn}.mlp_bda.post_norm.weight", f"{hf}.post_ffn_norm.weight"),
                 ReplicatedMapping(f"{ffn}.mlp_bda.gate", f"{hf}.post_ffn_residual.scale"),
             ]
-            mappings += (
-                self._dense_mappings(ffn, hf) if kind == "dense" else self._moe_mappings(ffn, hf)
-            )
+            if kind == "dense":
+                mappings += self._dense_mappings(ffn, hf)
+            else:
+                mappings += self._moe_mappings(ffn, hf, router_mapping)
+                router_mapping = AutoMapping  # Warn only once per import.
         return MegatronMappingRegistry(*mappings)
 
     @staticmethod
@@ -894,12 +868,12 @@ class ErgoBridge(MegatronModelBridge):
         ]
 
     @staticmethod
-    def _moe_mappings(ffn: str, hf: str) -> list:
+    def _moe_mappings(ffn: str, hf: str, router_mapping: type[AutoMapping]) -> list:
         ff = f"{hf}.feed_forward"
         experts = f"{ffn}.mlp.experts"
         return [
             # The router kernel and the shared-expert matrices are stored in x out.
-            AutoMapping(f"{ffn}.mlp.router.weight", f"{ff}.gate_kernel", permute_dims=(1, 0)),
+            router_mapping(f"{ffn}.mlp.router.weight", f"{ff}.gate_kernel", permute_dims=(1, 0)),
             ReplicatedMapping(f"{ffn}.mlp.router.expert_bias", f"{ff}.router_bias"),
             # Grouped-GEMM expert names, then SequentialMLP's (local_experts.{e}).
             ErgoExpertStackMapping(f"{experts}.linear_fc1.weight*", f"{ff}.up_proj"),
@@ -908,8 +882,6 @@ class ErgoBridge(MegatronModelBridge):
             ErgoExpertStackMapping(
                 f"{experts}.local_experts.*.linear_fc2.weight", f"{ff}.down_proj"
             ),
-            # Both expert backends name the expert norm linear_fc2_norm, so one mapping serves both.
-            # FIXME: Drop the weight{e} name once conversion has an EP rule for expert norms.
             ErgoExpertStackMapping(
                 f"{experts}.linear_fc2_norm.weight*", f"{ff}.expert_output_norm.scale"
             ),

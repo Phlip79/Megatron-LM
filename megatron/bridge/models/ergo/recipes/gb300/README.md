@@ -167,11 +167,13 @@ tokenizer.tokenizer_type=SFTTokenizer tokenizer.tokenizer_model=/data/ergo-token
 checkpoint.pretrained_checkpoint=/checkpoints/ergo-pretrain logger.log_throughput=false
 ```
 
-Bridge supports HF export from a wrapped MFSDP v2 model. For import, first convert
-the HF weights with DDP and save `torch_dist`, then run
-`checkpoint_inspector.py convert-torch-dist-to-fsdp-dtensor`. The alternative
-is to import with MFSDP v1 and save `fsdp_dtensor`. Loading HF weights directly
-into an already wrapped v2 model or onto meta parameters is unsupported.
+For direct HF import, create the bridge with `AutoBridge.from_hf_pretrained(path)`.
+Use `bridge.get_model(cfg.model, load_weights=True, use_megatron_fsdp=True,
+ddp_config=cfg.ddp)` with the validated recipe. With meta initialization, the
+builder wraps the model first. Bridge runs the registered mappings and loads
+the local shards into MFSDP v2 main and compute weights. For a model already
+wrapped in v2, use `bridge.load_hf_weights(model)` in place. The streaming
+iterator does not populate these buffers.
 
 Use a Megatron `fsdp_dtensor` checkpoint root for `checkpoint.pretrained_checkpoint`.
 This loads weights and starts a fresh optimizer. To save or resume training
