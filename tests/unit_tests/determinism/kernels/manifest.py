@@ -1699,6 +1699,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
     ),
+    KernelEntry(
+        name="ergo_expert_rmsnorm",
+        sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="triton",
+        notes="NCCL EP fused expert RMSNorm, BF16 combine and fixed-order gain gradient.",
+    ),
     # ---------------------------------------------------------------- Ergo bridge blocks
     KernelEntry(
         name="ergo_blocks",
