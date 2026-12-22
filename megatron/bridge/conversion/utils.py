@@ -22,13 +22,20 @@ import pickle
 import re
 import types
 from collections import defaultdict
-from typing import Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
 from rich.table import Table
+from torch.distributed.tensor import DTensor
 from transformers.configuration_utils import PretrainedConfig
 
+from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.core.transformer.module import MegatronModule
+
+if TYPE_CHECKING:
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        FsdpParameterGroup,
+    )
 
 
 def mcore_to_hf_window_size(window_size: int | list[int] | tuple[int, int] | None) -> int | None:
@@ -538,3 +545,121 @@ def is_modelopt_dynamic_module(module):
         return isinstance(module, DynamicModule)
     except ImportError:
         return False
+
+
+def _get_v2_parameter_group(param: torch.Tensor | None) -> "FsdpParameterGroup | None":
+    """Detect v2 by group ownership, including cached compute-parameter bindings."""
+    try:
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+            get_containing_parameter_group,
+        )
+    except ImportError:
+        return None
+    return get_containing_parameter_group(param)
+
+
+def _megatron_fsdp_version(param: torch.Tensor | None) -> int:
+    """Return 0, 1, or 2 without treating every DTensor as Megatron-FSDP."""
+    if _get_v2_parameter_group(param) is not None:
+        return 2
+    if isinstance(param, DTensor) and hasattr(param, "orig_param"):
+        return 1
+    return 0
+
+
+def _reject_meta_parameters(
+    params: Iterable[torch.Tensor | None], pp_group: torch.distributed.ProcessGroup | None = None
+) -> None:
+    """Reject stale meta bindings on every PP rank before weight collectives."""
+    has_meta = any(param is not None and param.is_meta for param in params)
+    if pp_group is not None and pp_group.size() > 1:
+        flags = [False] * pp_group.size()
+        torch.distributed.all_gather_object(flags, has_meta, group=pp_group)
+        has_meta = any(flags)
+    if has_meta:
+        raise ValueError(
+            "Cannot export a meta parameter. Materialize and wrap the model, then rebuild "
+            "conversion tasks after wrapping; cached tasks may refer to replaced meta parameters."
+        )
+
+
+def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
+    """Gather storage shards; v2 and GTP results retain their TP/EP-local shape.
+
+    All ranks in the parameter's data-parallel mesh must call in the same order.
+    Always read v2 main weights so repeated exports observe optimizer updates,
+    including when a conversion task captured an unsharded compute parameter.
+    """
+    _reject_meta_parameters((param,))
+    group = _get_v2_parameter_group(param)
+    if group is not None:
+        try:
+            from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+                uneven_dtensor_to_full_tensor as v2_full_tensor,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "Exporting HF weights from Megatron-FSDP v2 requires Megatron-Core with "
+                "NVIDIA/Megatron-LM#10324."
+            ) from exc
+        # Resolve by identity, never by a module name that may have been rebound.
+        # The Core API accepts only the sharded binding, even for cached tasks.
+        for parameter in group.fsdp_parameters:
+            if param is parameter.sharded or param is parameter.unsharded:
+                full_weight = v2_full_tensor(parameter.sharded)
+                break
+        else:
+            raise ValueError(
+                "The cached parameter is no longer owned by its Megatron-FSDP v2 group."
+            )
+        # Quantized groups use storage dtypes (e.g. uint8 for MXFP8), not a
+        # floating compute dtype. Keep main-weight precision for those groups.
+        if group.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            full_weight = full_weight.to(group.dtype)
+        return full_weight
+    if isinstance(param, DTensor):
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+            uneven_dtensor_to_full_tensor,
+        )
+
+        return uneven_dtensor_to_full_tensor(param)
+    return _gather_gtp_weight(param)
+
+
+def _fsdp_v2_import_targets(
+    models: Iterable[torch.nn.Module],
+) -> dict[torch.Tensor, tuple["FsdpParameterGroup", int]]:
+    """Index the main-weight buffers by parameter identity, independent of wrapper names."""
+    targets = {}
+    for model in models:
+        for param in model.parameters():
+            if param.is_meta:
+                raise ValueError("Materialize meta parameters before importing HF weights.")
+            if param in targets:
+                continue
+            group = _get_v2_parameter_group(param)
+            if group is None:
+                if isinstance(param, DTensor) and not hasattr(param, "megatron_fsdp_slice"):
+                    raise ValueError(
+                        "Cannot import into a DTensor without Megatron-FSDP ownership."
+                    )
+                continue
+            for index, binding in enumerate(group.fsdp_parameters):
+                targets[binding.sharded] = (group, index)
+            if param not in targets:
+                raise ValueError("Import requires the sharded Megatron-FSDP v2 parameters.")
+    return targets
+
+
+def _reject_fsdp_v2_streaming_import(models: Iterable[torch.nn.Module]) -> None:
+    """Only in-place import can write v2 buffers and refresh the compute weights."""
+    for model in models:
+        ddp_config = getattr(model, "ddp_config", None)
+        if (
+            getattr(ddp_config, "use_megatron_fsdp", False)
+            and getattr(ddp_config, "megatron_fsdp_version", 1) == 2
+        ) or any(_megatron_fsdp_version(param) == 2 for param in model.parameters()):
+            raise NotImplementedError(
+                "Streaming HF import does not support Megatron-FSDP v2. "
+                "Use AutoBridge.load_hf_weights() to load the wrapped model in place."
+            )

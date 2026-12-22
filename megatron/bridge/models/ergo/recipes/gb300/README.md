@@ -1,5 +1,8 @@
 # Amazon Ergo at 128K on GB300
 
+The benchmark results below describe #10320 at `f6914c6f9`. The combined implementation
+uses the Ergo blocks from #10836 and still needs a GB300 rerun.
+
 Both recipes use THD attention on 128 GB300s with TP=PP=ETP=1, CP=8,
 EP=32 and 16 data-parallel replicas. The global batch has 16 samples or packs
 of 131,072 tokens each. Ulysses all-to-all distributes Ergo's eight KV heads
@@ -164,6 +167,14 @@ tokenizer.tokenizer_type=SFTTokenizer tokenizer.tokenizer_model=/data/ergo-token
 checkpoint.pretrained_checkpoint=/checkpoints/ergo-pretrain logger.log_throughput=false
 ```
 
+For direct HF import, create the bridge with `AutoBridge.from_hf_pretrained(path)`.
+Use `bridge.get_model(cfg.model, load_weights=True, use_megatron_fsdp=True,
+ddp_config=cfg.ddp)` with the validated recipe. With meta initialization, the
+builder wraps the model first. Bridge runs the registered mappings and loads
+the local shards into MFSDP v2 main and compute weights. For a model already
+wrapped in v2, use `bridge.load_hf_weights(model)` in place. The streaming
+iterator does not populate these buffers.
+
 Use a Megatron `fsdp_dtensor` checkpoint root for `checkpoint.pretrained_checkpoint`.
 This loads weights and starts a fresh optimizer. To save or resume training
 state, set `checkpoint.save=/checkpoints/run checkpoint.save_interval=10`
@@ -175,10 +186,12 @@ The reference path uses all-to-all for expert dispatch so weighted expert
 outputs stay in FP32 through token reduction. For the original CP=32, EP=32
 configuration, switch context parallelism to all-gather and reset the unused
 flex backend to clear the NCCL EP requirement. Use the CP=32 overrides above
-and pass these additional settings to `run_ergo`.
+and pass these additional settings to `run_ergo`. Use one layer per recompute
+segment with the unfused router, overriding the CP=32 recompute size.
 
 ```bash
 model.transformer.moe_token_dispatcher_type=alltoall \
+model.transformer.recompute_num_layers=1 \
 model.transformer.moe_flex_dispatcher_backend=deepep \
 model.transformer.moe_use_grouped_tensor=false \
 model.transformer.use_transformer_engine_op_fuser=false \

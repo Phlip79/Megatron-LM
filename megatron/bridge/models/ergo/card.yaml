@@ -14,7 +14,8 @@ summary: >
   MLP. Each subsequent block routes each token to eight of 256 experts and
   also runs a shared expert.
 
-  On 128 GB300s, the 128K THD recipes sustained 664.41 model TFLOP/s/GPU
+  Historical results from #10320 (f6914c6f9) precede the change to the #10836
+  model and #10327 export. On 128 GB300s, the 128K THD recipes sustained 664.41 model TFLOP/s/GPU
   in aligned pretraining and 577.71 in long-context SFT over steps 6–25. Both used
   random weights, synthetic data and forced expert load balancing. An earlier
   driver imported the pinned MXFP4 release, replayed an optimizer step and
@@ -37,7 +38,7 @@ model:
   hf_revision: 6c3135eb42c8ef2ae46eb693e1a503f57432ff26  # pragma: allowlist secret
   architecture: ErgoForCausalLM
   min_transformers_version: "5.25.0"
-# Target environment for pending verification with the in-tree Megatron Bridge.
+# Historical environment from the original GB300 runs. Rerun with the current checkout.
 verification_environment:
   base_container: nvcr.io/nvidia/pytorch:26.11-py3
   bridge_commit: ab80c50aa7111006493e33bbaa179a5db537d53c  # pragma: allowlist secret
@@ -73,7 +74,7 @@ items:
     expected_result: >
       Import all 1,275 source tensors and reload the resulting Megatron checkpoint.
       On 2026-12-10, a training driver verified SHA-256 hashes for all 65 source
-      shards and loaded the release directly into Megatron FSDP v2 on 128 GB300s
+      shards and loaded the release with a previous, separate MFSDP v2 importer on 128 GB300s
       with CP128 and EP128. That run saved a training checkpoint after step 1.
       The standalone conversion command above still needs a round trip.
 

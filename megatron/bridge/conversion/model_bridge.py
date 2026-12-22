@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/models/conversion/model_bridge.py
+# PEFT export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/11e361527de041f292f7cb9e97c191bb063bf87d/src/megatron/bridge/models/conversion/model_bridge.py
 # Source license: Apache-2.0.
 # Follow-up fixes from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b57951ad292e43209f1cc7d4b5500768365a20ac/src/megatron/bridge/models/conversion/model_bridge.py
 
@@ -60,7 +61,6 @@ from megatron.bridge.conversion.fp8_export import (
     get_fp8_export_tensors,
 )
 from megatron.bridge.conversion.gtp import (
-    _gather_gtp_weight,
     _get_mapping_shape,
     _gtp_weight_load_context,
     _is_gtp_param,
@@ -72,6 +72,7 @@ from megatron.bridge.conversion.param_mapping import (
     LocalHFParamSpec,
     MegatronParamMapping,
 )
+from megatron.bridge.conversion.peft_bridge import MegatronPeftBridge
 from megatron.bridge.conversion.quant_bridge import MegatronQuantizationBridge
 from megatron.bridge.conversion.quant_mapping import AmaxMapping, amax_mapping_hf_names
 from megatron.bridge.conversion.transformers_compat import (
@@ -79,6 +80,11 @@ from megatron.bridge.conversion.transformers_compat import (
     rope_theta_from_hf,
 )
 from megatron.bridge.conversion.utils import (
+    _fsdp_v2_import_targets,
+    _materialize_full_weight,
+    _megatron_fsdp_version,
+    _reject_fsdp_v2_streaming_import,
+    _reject_meta_parameters,
     extract_sort_key,
     get_module_and_param_from_name,
     persistent_buffers,
@@ -94,10 +100,6 @@ from megatron.bridge.models.common.transformer_config import (
 from megatron.bridge.utils import fusions
 from megatron.bridge.utils.activation_map import ACTIVATION_FUNC_MAP, str_to_dtype
 from megatron.core import parallel_state
-from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
-    FullyShardedDataParallelV1,
-    FullyShardedDataParallelV2,
-)
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
@@ -113,6 +115,12 @@ MegatronModel = TypeVar("MegatronModel", bound=MegatronModule)
 _BridgeImplClass = TypeVar("_BridgeImplClass", bound="MegatronModelBridge")
 
 ExportWeightDtype = torch.dtype | Literal["source", "megatron"]
+
+# Weight quantizers of MoE routed (not shared) experts; group 1 names the experts module.
+_ROUTED_EXPERT_WEIGHT_QUANTIZER = re.compile(
+    r"^((?:.*\.)?experts)\..*\.weight_quantizer(?:\.\d+)*$"
+)
+_UNFOLDED_EXPERTS = "unfolded expert weight quantizers"
 
 
 def validate_export_weight_dtype(weight_dtype: ExportWeightDtype) -> None:
@@ -404,13 +412,15 @@ def _get_pg_collection_from_model(megatron_model: MegatronModule | List[Megatron
     return getattr(unwrapped, "pg_collection", None)
 
 
-def _get_pp_group(megatron_model: MegatronModule | List[MegatronModule] | None):
+def _get_pp_group(
+    megatron_model: MegatronModule | List[MegatronModule] | None, *, check_initialized: bool = True
+):
     """Return the pipeline-parallel group, preferring the model's pg_collection."""
     pg = _get_pg_collection_from_model(megatron_model)
     pp_group = getattr(pg, "pp", None) if pg is not None else None
     if pp_group is not None:
         return pp_group
-    return parallel_state.get_pipeline_model_parallel_group()
+    return parallel_state.get_pipeline_model_parallel_group(check_initialized=check_initialized)
 
 
 def _get_pp_rank(megatron_model: MegatronModule | List[MegatronModule] | None) -> int:
@@ -472,7 +482,10 @@ def _megatron_local_name_to_global(
     # (and for the decentralized PG path, ``pg_collection.ep`` may be ``None``).
     is_grouped_expert_param = ".experts.linear_fc" in param_name
     is_local_expert_param = ".experts.local_experts." in param_name
-    is_expert_param = is_grouped_expert_param or is_local_expert_param
+    # Adapters are not sharded across EP ranks.
+    is_expert_param = (
+        is_grouped_expert_param or is_local_expert_param
+    ) and ".adapter." not in param_name
     ep_group = _get_ep_group(models) if is_expert_param else None
     if is_expert_param and ep_group is not None and get_pg_size(ep_group) > 1:
         num_experts = config.num_moe_experts
@@ -526,7 +539,9 @@ def suppress_hf_passthrough() -> Iterator[None]:
         _SUPPRESS_HF_PASSTHROUGH.reset(token)
 
 
-class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, MegatronModel]):
+class MegatronModelBridge(
+    MegatronPeftBridge, MegatronQuantizationBridge, Generic[HFPreTrained, MegatronModel]
+):
     """
     High-level orchestrator for HuggingFace ↔ Megatron model conversions.
 
@@ -1197,7 +1212,9 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_param_name, _ in _named_conversion_parameters(
                 model, exclude_module_types, exclude_param_patterns=exclude_param_patterns
             ):
-                if "_extra_state" in local_param_name:
+                if "_extra_state" in local_param_name or self._is_adapter_param_name(
+                    local_param_name
+                ):
                     continue
                 local_param_name = self._unwrap_name(local_param_name)
                 global_param_name = _megatron_local_name_to_global(
@@ -1251,9 +1268,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
         Raises:
             ValueError: If an enabled quantizer has no HF mapping or holds tensors other than
-                ``_amax`` (which are not exported), a disabled quantizer still rotates or scales its
-                input (which the recipe cannot carry), or ranks disagree on the state of a quantizer
-                exported under the same HF name.
+                ``_amax`` (which are not exported), a MoE routed expert's weight quantizer is not
+                folded, a disabled quantizer still rotates or scales its input (which the recipe
+                cannot carry), or ranks disagree on the state of a quantizer exported under the
+                same HF name.
         """
         from modelopt.torch.quantization.nn import TensorQuantizer
 
@@ -1278,6 +1296,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                             f"{global_name} (disabled but rotates or scales its input)"
                         )
                     continue
+                experts = _ROUTED_EXPERT_WEIGHT_QUANTIZER.match(global_name)
+                if experts:
+                    unsupported.append(f"{experts.group(1)} ({_UNFOLDED_EXPERTS})")
+                    continue
                 mapping = registry.megatron_to_hf_lookup(f"{global_name}._amax")
                 hf_names = (
                     amax_mapping_hf_names(mapping, model_config.num_moe_experts) if mapping else []
@@ -1298,7 +1320,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             torch.distributed.all_gather_object(per_rank, (recipe, unsupported))
         unsupported = sorted({name for _, names in per_rank for name in names})
         if unsupported:
-            raise ValueError(f"ModelOpt quantizers cannot be exported: {unsupported}")
+            message = f"ModelOpt quantizers cannot be exported: {unsupported}"
+            if any(_UNFOLDED_EXPERTS in name for name in unsupported):
+                message += (
+                    ". vLLM fake-quant serving merges the expert weight ranges, so fold the weights "
+                    "first (mtq.fold_weight), as examples/post_training/modelopt/export.py "
+                    "--export-vllm-fq does."
+                )
+            raise ValueError(message)
         merged = {}
         for rank_recipe, _ in per_rank:
             for hf_name, state in rank_recipe.items():
@@ -1724,23 +1753,9 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
-        # MFSDP v2 packs parameters into row-aligned buffers. A DTensor's
-        # nominal Shard(0) does not describe its actual (possibly empty) rows.
-        is_mfsdp_v2 = isinstance(megatron_model[0], FullyShardedDataParallelV2)
-        v2_chunks = {}
-        if is_mfsdp_v2:
-            from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-                chunk_metadata_by_fqn,
-            )
+        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV1
 
-            for model in megatron_model:
-                chunks = chunk_metadata_by_fqn(model)
-                # Wrapper prefixes differ from conversion task names. Join by identity.
-                v2_chunks.update(
-                    (param, chunks[name])
-                    for name, param in model.named_parameters()
-                    if name in chunks
-                )
+        v2_targets = _fsdp_v2_import_targets(megatron_model)
         unwrapped_model_list = unwrap_model(megatron_model)
         # [ModelOpt]: Hide extra parameters registered in Distillation mode
         with contextlib.ExitStack() as stack:
@@ -1779,13 +1794,15 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             if task.megatron_module is None:
                 continue
             key = str(task.mapping.hf_param)
-            chunk = v2_chunks.get(task.param_weight)
-            if is_mfsdp_v2 and isinstance(task.param_weight, DTensor) and chunk is None:
-                raise ValueError(f"Missing MFSDP v2 shard metadata for {task.global_param_name}")
-            if chunk is not None and not chunk.sizes[0]:
-                if last_grouped_use.get(key) == i:
-                    grouped_weights.pop(key, None)
-                continue
+            target = v2_targets.get(task.param_weight)
+            # All TP ranks must participate in the mapping's scatter, even if this
+            # DP rank owns no rows. At TP=1 we can skip reading the HF tensor.
+            if target is not None and task.mapping.tp_size == 1:
+                group, index = target
+                if not group.main_weight.get_owned_rows(index).numel:
+                    if last_grouped_use.get(key) == i:
+                        grouped_weights.pop(key, None)
+                    continue
             is_grouped = getattr(task.mapping, "is_grouped_export", False)
             if is_grouped and key in grouped_weights:
                 hf_weights = grouped_weights[key]
@@ -1806,7 +1823,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 assert (
                     task.param_weight is not None
                 ), "param_weight is required for HF->Megatron conversion"
-                if isinstance(task.param_weight, DTensor) and chunk is None:
+                if target is None and isinstance(task.param_weight, DTensor):
                     sliced_converted_weights = converted_weights.reshape(-1)[
                         task.param_weight.megatron_fsdp_slice
                     ]
@@ -1839,14 +1856,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                         f"  Bridge type: {type(task.mapping).__name__}\n"
                         f"  HF mapping: {task.mapping.hf_param}"
                     )
-                if chunk is not None:
-                    local = task.param_weight.to_local()
-                    if local.shape != chunk.sizes:
-                        raise ValueError(
-                            f"MFSDP v2 shard shape mismatch for {task.global_param_name}"
-                        )
-                    with torch.no_grad():
-                        local.copy_(converted_weights.narrow(0, chunk.offsets[0], chunk.sizes[0]))
+                if target is not None:
+                    # The mapping produced the logical TP/EP-local tensor. MCore
+                    # owns the packed layout, including padding and uneven shards.
+                    group, index = target
+                    group.main_weight.copy_from(index, converted_weights)
                     continue
                 converted_weights = _slice_gtp_weight(converted_weights, task.param_weight)
                 if capture_unquantized_state_dict:
@@ -1864,15 +1878,15 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 ):
                     task.param_weight.copy_(converted_weights)
         self.finalize_hf_import(megatron_model)
-        if is_mfsdp_v2:
+        if v2_targets:
             from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
                 sync_model_weights_from_main_weights,
             )
 
-            sync_model_weights_from_main_weights(v2_chunks)
+            sync_model_weights_from_main_weights(v2_targets)
         elif isinstance(megatron_model[0], FullyShardedDataParallelV1):
-            for m in megatron_model:
-                m.module.install_optimized_model_weights()
+            for model in megatron_model:
+                model.module.install_optimized_model_weights()
             return megatron_model
         if capture_unquantized_state_dict:
             # Keep Megatron's single-chunk convention: "model" instead of "model0".
@@ -1972,6 +1986,8 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
+        _reject_fsdp_v2_streaming_import(megatron_model)
+
         # Use provided conversion tasks or build them
         if conversion_tasks is None:
             conversion_tasks = self.build_conversion_tasks(hf_pretrained, megatron_model)
@@ -2015,6 +2031,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
         """Export weights and emit ``None`` after each conversion task.
 
@@ -2098,6 +2115,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 "policy can be recorded at task-build time."
             )
 
+        # Discover adapters before filtering by PP stage so all ranks participate.
+        adapter_tasks_by_base = {}
+        if merge_adapter_weights and any(
+            ".to_wrap.weight" in task.global_param_name for task in conversion_tasks
+        ):
+            adapter_tasks_by_base = self.build_adapter_conversion_tasks(unwrapped_model_list)
+        materialized_adapters = {}
+
         if current_pp_stage_only:
             # Keep the globally deterministic task construction above, but only
             # execute tasks whose parameter is physically present on this PP
@@ -2123,6 +2148,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 if task.param_weight is not None and _canonical_owner(task) == current_pp_rank
             ]
 
+        _reject_meta_parameters(
+            (task.param_weight for task in conversion_tasks),
+            pp_group=(
+                None
+                if current_pp_stage_only
+                else _get_pp_group(megatron_model, check_initialized=False)
+            ),
+        )
         megatron_to_hf_tasks = conversion_tasks
         unwrapped_model = unwrapped_model_list[0]
         model_config = unwrapped_model.config
@@ -2149,14 +2182,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         ):
             merged_result = None
             tensor = None
-            if isinstance(task.param_weight, DTensor):
-                from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
-                    uneven_dtensor_to_full_tensor,
-                )
-
-                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
-            else:
-                megatron_weights = _gather_gtp_weight(task.param_weight)
+            megatron_weights = _materialize_full_weight(task.param_weight)
             megatron_module = task.megatron_module
             if task.vp_stage is not None and self._should_skip_mtp_duplicate_embedding_export(
                 task.global_param_name, megatron_model[task.vp_stage]
@@ -2164,17 +2190,32 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 megatron_weights = None
                 megatron_module = None
 
+            base_prefix, wrapped, _ = task.global_param_name.partition(".to_wrap.weight")
+            adapter_tasks = adapter_tasks_by_base.get(base_prefix) if wrapped else None
+            grouped_export = getattr(task.mapping, "is_grouped_export", False)
+            if grouped_export and adapter_tasks and megatron_weights is not None:
+                # Packed HF mappings can transpose and interleave the base weights.
+                # Merge each local expert in its native layout before those transforms.
+                megatron_weights = self._merge_grouped_export_adapter_weights(
+                    task, megatron_weights, adapter_tasks
+                )
             with _mapping_export_context():
                 converted_weights_dict = task.mapping.megatron_to_hf(
                     megatron_weights, megatron_module
                 )
+                if adapter_tasks and not grouped_export:
+                    if base_prefix not in materialized_adapters:
+                        materialized_adapters[base_prefix] = self.materialize_adapter_weights(
+                            adapter_tasks
+                        )
+                    converted_weights_dict = self._merge_lora_adapter_weights(
+                        megatron_model,
+                        converted_weights_dict,
+                        materialized_adapters[base_prefix],
+                        hf_state_dict=hf_state_dict,
+                    )
             # --- Grouped export path: accumulate per-expert weights, yield when complete ---
-            if getattr(task.mapping, "is_grouped_export", False):
-                # Cast each expert before buffering so BF16 exports do not stage and
-                # stack a whole layer of FP32 optimizer weights.
-                converted_weights_dict = self._cast_export_weight_dtype(
-                    converted_weights_dict, task.weight_dtype
-                )
+            if grouped_export:
                 if cpu and task.export_hook is None:
                     # Stage expert slices on CPU before buffering a full layer.
                     converted_weights_dict = {
@@ -2189,6 +2230,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                     grouped_sources=_grouped_sources,
                 )
                 if merged_result is not None:
+                    merged_result = self._cast_export_weight_dtype(merged_result, task.weight_dtype)
                     for hf_name, tensor in merged_result.items():
                         # Report every per-expert task packed into this tensor, not just the one
                         # that happened to complete the group.
@@ -2225,6 +2267,9 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 tied_output_hf_name = self._get_tied_output_hf_name(task, tied_mapping_registry)
 
             for hf_name, tensor in converted_weights_dict.items():
+                if wrapped and not merge_adapter_weights:
+                    prefix, dot, suffix = hf_name.rpartition(".")
+                    hf_name = f"{prefix}.base_layer.{suffix}" if dot else f"{hf_name}.base_layer"
                 if tied_output_hf_name is not None and hf_name == task.mapping.hf_param:
                     emit_output_weight = isinstance(hf_pretrained, PretrainedConfig)
                     if hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
@@ -2276,6 +2321,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Export Megatron weights as the existing flat HuggingFace stream."""
         for event in self._stream_weight_events_megatron_to_hf(
@@ -2284,6 +2330,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
@@ -2640,7 +2687,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_name, _ in _named_conversion_parameters(
                 model, exclude_module_types, exclude_param_patterns=exclude_param_patterns
             ):
-                if "_extra_state" in local_name:
+                if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
                 local_name = self._unwrap_name(local_name)
@@ -2712,7 +2759,9 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         hf_key_set = set(hf_keys) if hf_keys is not None else None
 
         for global_name in global_param_names:
-            mapping = mapping_registry.megatron_to_hf_lookup(global_name)
+            mapping = mapping_registry.megatron_to_hf_lookup(
+                self._get_lora_unwrapped_name(global_name)
+            )
             if mapping is None:
                 missing_mappings.append(global_name)
                 continue
@@ -2792,14 +2841,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         Returns:
             Dictionary mapping global parameter names to FP8 export layouts.
         """
-        local_fp8_layouts: Dict[str, FP8ExportLayout | Literal[-1]] = {}
+        local_fp8_layouts: Dict[str, FP8ExportLayout | Literal[-1, -2]] = {}
         global_name_set = set(sorted_global_param_names_all_pp_ranks)
 
         for vp_stage, model in enumerate(megatron_model):
             for local_name, _ in itertools.chain(
                 model.named_parameters(), persistent_buffers(model)
             ):
-                if "_extra_state" in local_name:
+                if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
                 local_name = self._unwrap_name(local_name)
@@ -2815,6 +2864,12 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 if local_weights is None:
                     continue
 
+                if _megatron_fsdp_version(local_weights) == 2:
+                    # V2's bound main weights do not carry compute FP8 scales.
+                    # Propagate rejection even when no FP8 metadata is visible.
+                    local_fp8_layouts[global_name] = -2
+                    continue
+
                 layout = detect_fp8_export_layout(
                     local_weights,
                     fp8_recipe=getattr(model_config, "fp8_recipe", None),
@@ -2826,7 +2881,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                     local_fp8_layouts[global_name] = -1 if _is_gtp_param(local_weights) else layout
 
         # Gather across PP ranks to ensure consistent insertion decisions
-        fp8_layouts_list: list[Dict[str, FP8ExportLayout | Literal[-1]] | None] = [
+        fp8_layouts_list: list[Dict[str, FP8ExportLayout | Literal[-1, -2]] | None] = [
             None
         ] * get_pg_size(pp_group)
         torch.distributed.all_gather_object(fp8_layouts_list, local_fp8_layouts, group=pp_group)
@@ -2836,6 +2891,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 continue
             # Validate only after every PP rank has completed the collective.
             for global_name, layout in layouts.items():
+                if layout == -2:
+                    raise ValueError(
+                        f"{global_name}: raw FP8 export does not support Megatron-FSDP v2; "
+                        "use gathered dequantized export instead"
+                    )
                 if layout == -1:
                     raise ValueError(
                         f"{global_name}: raw FP8 export does not support GTP sharding; "
@@ -2921,7 +2981,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_name, _ in itertools.chain(
                 model.named_parameters(), persistent_buffers(model)
             ):
-                if "_extra_state" in local_name:
+                if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
                 local_name = self._unwrap_name(local_name)
@@ -3041,8 +3101,23 @@ def stream_weights_megatron_to_hf(
     show_progress: bool = True,
     conversion_tasks: Optional[List[WeightConversionTask]] = None,
     current_pp_stage_only: bool = False,
+    merge_adapter_weights: bool = True,
 ) -> Iterable[HFWeightTuple]:
     """Bridge Megatron model state to HuggingFace format."""
+    ...
+
+
+@dispatch
+def stream_adapter_weights_megatron_to_hf(
+    dispatch_instance: MegatronModel,
+    megatron_model: Union[MegatronModel, List[MegatronModel]],
+    cpu: bool = True,
+    show_progress: bool = True,
+    exclude_adapter_base_prefixes: Optional[Iterable[str]] = None,
+    expand_shared_outer: bool = False,
+    stack_3d_moe: bool = False,
+) -> Iterable[HFWeightTuple]:
+    """Bridge only adapter weights from Megatron to HuggingFace format."""
     ...
 
 
@@ -3097,6 +3172,7 @@ def register_bridge_implementation(
         show_progress: bool = True,
         conversion_tasks: Optional[List[WeightConversionTask]] = None,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple]:
         bridge = bridge_class()
 
@@ -3112,7 +3188,28 @@ def register_bridge_implementation(
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             **({"current_pp_stage_only": True} if current_pp_stage_only else {}),
+        )
+
+    @stream_adapter_weights_megatron_to_hf.impl((source, target))
+    def _adapter_stream_registered_impl(
+        _,
+        megatron_model: Union[MegatronModel, List[MegatronModel]],
+        cpu: bool = True,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Optional[Iterable[str]] = None,
+        expand_shared_outer: bool = False,
+        stack_3d_moe: bool = False,
+    ) -> Iterable[HFWeightTuple]:
+        bridge = bridge_class()
+        return bridge.stream_adapter_weights_megatron_to_hf(
+            megatron_model,
+            cpu=cpu,
+            show_progress=show_progress,
+            exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+            expand_shared_outer=expand_shared_outer,
+            stack_3d_moe=stack_3d_moe,
         )
 
     @stream_weights_megatron_to_hf_quant.impl((source, target))
@@ -3147,6 +3244,7 @@ def register_bridge_implementation(
     # Set meaningful names for debugging
     _get_model_bridge_impl.__name__ = f"_bridge_with_{bridge_class_name}"
     _megatron_to_hf_registered_impl.__name__ = f"_megatron_to_hf_with_{bridge_class_name}"
+    _adapter_stream_registered_impl.__name__ = f"_adapter_stream_with_{bridge_class_name}"
 
 
 def create_bridge_decorator(

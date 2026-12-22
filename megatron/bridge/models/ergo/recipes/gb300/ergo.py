@@ -2,17 +2,36 @@
 
 """Amazon Ergo training at 128K context on 128 GB300 GPUs."""
 
-from dataclasses import asdict
-
 import torch
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.core.optimizer import OptimizerConfig
+from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
 from megatron.training.config import PretrainConfigContainer, SchedulerConfig
-from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 
 _CONTEXT_LENGTH = 131072
+_CODERFORGE_REVISION = "060fca96cf723b2ebab3181e9e59fafd273df3cb"
+
+
+class ErgoSFTTokenizer(MegatronTokenizerText):
+    """Expose Ergo's assistant turns to Bridge without changing the HF chat template."""
+
+    def assistant_mask_boundary_config(self):
+        from megatron.bridge.data.conversation_processing import (
+            assistant_mask_boundary_config_from_markers,
+        )
+
+        return assistant_mask_boundary_config_from_markers(
+            self,
+            assistant_start="Assistant<ctrl0>",
+            assistant_end="<ctrl100>",
+            role_start_markers={
+                "system": "System<ctrl0>",
+                "user": "User<ctrl0>",
+                "tool": "CodeExecutor<ctrl0>",
+            },
+        )
 
 
 def _ergo_128k_config() -> PretrainConfigContainer:
@@ -23,6 +42,7 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     # Build the release architecture from metadata without resolving a checkpoint.
     source = ErgoConfig(
         architectures=["ErgoForCausalLM"],
+        dtype=torch.bfloat16,
         num_hidden_layers=64,
         head_dim=128,
         max_position_embeddings=1048576,
@@ -38,6 +58,11 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     transformer.max_seq_length_per_sample = _CONTEXT_LENGTH
     # Ulysses distributes Ergo's eight KV heads one per CP rank.
     transformer.cp_comm_type = "a2a"
+    # The scheduler counts CP alignment padding against the packed token budget.
+    transformer.sequence_packing_scheduler = "dp_balanced"
+    transformer.variable_seq_lengths = True
+    transformer.max_seqlen_per_dp_cp_rank = _CONTEXT_LENGTH // transformer.context_parallel_size
+    transformer.pad_packed_seq_alignment = 2
     # NCCL EP packs aligned expert rows for the grouped GEMMs and fused output RMSNorm.
     transformer.moe_token_dispatcher_type = "flex"
     transformer.moe_flex_dispatcher_backend = "ncclep"
@@ -84,13 +109,8 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     # Prefetching a second expert bank can exhaust memory at 128K.
     cfg.ddp.suggested_communication_unit_size = 0
 
-    cfg.data.dataset.sequence_length = _CONTEXT_LENGTH
-    cfg.data.dataset.split = "1,0,0"
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     cfg.tokenizer.padded_vocab_size = cfg.model.vocab_size
-    cfg.tokenizer.null_tokenizer_pad_id = 0
-    cfg.tokenizer.null_tokenizer_eod_id = 1
     cfg.checkpoint.ckpt_format = "fsdp_dtensor"
     cfg.checkpoint.save = None
     cfg.checkpoint.load = None
@@ -107,24 +127,50 @@ def _ergo_128k_config() -> PretrainConfigContainer:
 def ergo_128k_pretrain_config() -> PretrainConfigContainer:
     """Pretrain on 128K GPT samples with THD boundaries between documents."""
     cfg = _ergo_128k_config()
+    cfg.data.dataset.sequence_length = _CONTEXT_LENGTH
+    cfg.data.dataset.split = "1,0,0"
     cfg.data.dataset.inter_document_masking = True
-    # CP pads each document to a multiple of 2 * CP. Give NCCL EP a common
-    # dispatch bound across ranks, with room for padding short documents.
-    transformer = cfg.model.transformer
-    transformer.sequence_packing_scheduler = "dp_balanced"
-    transformer.variable_seq_lengths = True
-    transformer.max_seqlen_per_dp_cp_rank = (
-        _CONTEXT_LENGTH // transformer.context_parallel_size + 256
-    )
-    transformer.pad_packed_seq_alignment = 2
+    # A full pretraining sample needs extra space for padding short documents.
+    cfg.model.transformer.max_seqlen_per_dp_cp_rank += 256
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.null_tokenizer_pad_id = 0
+    cfg.tokenizer.null_tokenizer_eod_id = 1
     return cfg
 
 
 def ergo_128k_sft_config() -> PretrainConfigContainer:
-    """Fine-tune on packed 128K conversations, with mock SFT data by default."""
+    """Fine-tune on CoderForge conversations packed online at up to 128K tokens."""
+    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+    from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig, resolve_hf_dataset_source
+
     cfg = _ergo_128k_config()
-    # SFTDataset supplies THD boundaries for the conversations in each pack.
-    cfg.data.dataset = SFTDatasetConfig(**asdict(cfg.data.dataset))
-    # Use the model's own chat template when switching to the real SFT tokenizer.
-    cfg.tokenizer.sft_tokenizer_prompt_format = "default"
+    # With CP8 on 128 GPUs, 16 conversations would leave just one per DP replica.
+    cfg.train.global_batch_size = 32
+    cfg.tokenizer.tokenizer_model = "Amazon-FMR/Ergo"
+    cfg.tokenizer.metadata_path = {
+        "library": "huggingface",
+        "class_path": __name__,
+        "class_name": ErgoSFTTokenizer.__name__,
+    }
+    # MCore requires this for tokenizer classes defined outside megatron.core.
+    cfg.tokenizer.trust_remote_class = True
+    # Expose path_or_dataset and subset for runs using locally staged Parquet shards.
+    source = HFDatasetSourceConfig(
+        dataset_name="coderforge",
+        load_kwargs={
+            "revision": _CODERFORGE_REVISION,
+            "data_files": {"SWE_Rebench": "trajectories/SWE_Rebench-*.parquet"},
+            "verification_mode": "no_checks",
+        },
+    )
+    cfg.data.dataset = GPTSFTDatasetConfig(
+        seq_length=_CONTEXT_LENGTH,
+        hf_dataset=resolve_hf_dataset_source(source),
+        preprocessing=ChatSFTPreprocessingConfig(),
+        enable_global_batch_packing=True,
+        do_validation=False,
+        do_test=False,
+    )
+    cfg.data.dataloader.dataloader_type = "cyclic"
     return cfg
