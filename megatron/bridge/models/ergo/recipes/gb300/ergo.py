@@ -7,10 +7,31 @@ import torch
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.core.optimizer import OptimizerConfig
+from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
 from megatron.training.config import PretrainConfigContainer, SchedulerConfig
 
 _CONTEXT_LENGTH = 131072
 _CODERFORGE_REVISION = "060fca96cf723b2ebab3181e9e59fafd273df3cb"
+
+
+class ErgoSFTTokenizer(MegatronTokenizerText):
+    """Expose Ergo's assistant turns to Bridge without changing the HF chat template."""
+
+    def assistant_mask_boundary_config(self):
+        from megatron.bridge.data.conversation_processing import (
+            assistant_mask_boundary_config_from_markers,
+        )
+
+        return assistant_mask_boundary_config_from_markers(
+            self,
+            assistant_start="Assistant<ctrl0>",
+            assistant_end="<ctrl100>",
+            role_start_markers={
+                "system": "System<ctrl0>",
+                "user": "User<ctrl0>",
+                "tool": "CodeExecutor<ctrl0>",
+            },
+        )
 
 
 def _ergo_128k_config() -> PretrainConfigContainer:
@@ -127,6 +148,13 @@ def ergo_128k_sft_config() -> PretrainConfigContainer:
     # With CP8 on 128 GPUs, 16 conversations would leave just one per DP replica.
     cfg.train.global_batch_size = 32
     cfg.tokenizer.tokenizer_model = "Amazon-FMR/Ergo"
+    cfg.tokenizer.metadata_path = {
+        "library": "huggingface",
+        "class_path": __name__,
+        "class_name": ErgoSFTTokenizer.__name__,
+    }
+    # MCore requires this for tokenizer classes defined outside megatron.core.
+    cfg.tokenizer.trust_remote_class = True
     # Expose path_or_dataset and subset for runs using locally staged Parquet shards.
     source = HFDatasetSourceConfig(
         dataset_name="coderforge",
