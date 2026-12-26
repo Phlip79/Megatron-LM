@@ -85,7 +85,9 @@ def _ergo_128k_config() -> PretrainConfigContainer:
     cfg.ddp.check_for_nan_in_grad = False
     cfg.ddp.grad_reduce_in_fp32 = False
     cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.bfloat16
-    cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
+    # Main gradients follow the BF16 parameters. With one microbatch per step, FP32 storage would
+    # only hold the BF16 reduce-scatter output, costing memory without adding precision.
+    cfg.ddp.megatron_fsdp_main_grads_dtype = None
     # Prefetching a second expert bank can exhaust memory at 128K.
     cfg.ddp.suggested_communication_unit_size = 0
 

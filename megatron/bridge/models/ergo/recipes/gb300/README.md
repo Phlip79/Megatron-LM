@@ -21,7 +21,7 @@ fuser uses unit scales because Ergo applies routing weights after the expert
 output normalization. That final operation uses a Triton kernel.
 The kernel normalizes in FP32, rounds to BF16, applies the routing weight in
 FP32 and sends BF16 outputs to NCCL EP for combination. FSDP communicates
-gradients in BF16 and stores the main gradients in FP32. These rounding steps
+and stores the main gradients in BF16, the parameter dtype. These rounding steps
 can change training results relative to the FP32 all-to-all path.
 
 Both recipes start with random weights and use mock data by default.
